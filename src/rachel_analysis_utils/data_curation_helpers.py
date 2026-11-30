@@ -197,35 +197,34 @@ def get_lick_bias_metrics(df_trials):
     return float(np.abs(lat_bias)), float(np.abs(var_bias))
 
 
-def drop_lick_bias_sessions(curation, df_sess, df_trials_raw,
-                            max_lat_bias=LAT_BIAS_THRESH, max_var_lat_bias=VAR_LAT_BIAS_THRESH):
+def add_lick_bias_metrics(curation, df_sess, df_trials_raw,
+                          max_lat_bias=LAT_BIAS_THRESH, max_var_lat_bias=VAR_LAT_BIAS_THRESH):
     """
-    Drop sessions with a strong left/right lick bias: the animal licks one side
-    noticeably slower than the other, and with a different spread of latencies.
-    A session is dropped only when BOTH metrics exceed their thresholds:
+    Record each session's left/right lick bias. Nothing is dropped: the numbers are
+    for you to inspect and filter on afterwards.
 
-        lat_bias_abs > max_lat_bias  and  var_lat_bias_abs > max_var_lat_bias
-
-    where
         lat_bias_abs: abs. value of normalized difference of mode latencies
         var_lat_bias_abs: abs. value of log difference of latency variances
-    (see get_lick_bias_metrics).
+    (see get_lick_bias_metrics). lick_bias is True when BOTH exceed their thresholds
+    (lat_bias_abs > max_lat_bias and var_lat_bias_abs > max_var_lat_bias): the animal
+    licks one side noticeably slower than the other, with a different spread. It is a
+    flag only; sessions with no estimable bias (NaN) are False.
 
-    curation: the run's curation table (see drop_high_ignore_sessions)
+    curation: the run's curation table, or None
     df_sess: needs ses_idx, which must be unique (one recording per day, i.e. after
-        nwb_utils.select_sessions' same-day dedupe). lat_bias_abs, var_lat_bias_abs and
-        lick_bias are added for every session.
+        select_sessions' same-day dedupe)
     df_trials_raw: trials of the sessions in df_sess, concatenated, e.g. straight from
         nwb_utils.create_df_trials (no enrichment needed). Needs ses_idx,
         choice_time_in_trial and animal_response. It must hold only one recording per
         ses_idx: two same-day recordings would be pooled into one estimate. Sessions
-        with no trials get NaN metrics and are kept.
+        with no trials get NaN metrics.
 
-    Returns (curation, df_sess). Curation rows of the dropped sessions that were still
-    kept get keep=False, dropped_by='lick_bias', and both metrics as drop_reason; rows
-    already dropped by an earlier step keep their own reason. Dropped sessions are
-    removed from the returned df_sess. Neither input is modified.
+    Returns (curation, df_sess), both copies with lat_bias_abs, var_lat_bias_abs and
+    lick_bias added: to every df_sess row, and to every curation row of the session
+    (NaN / False for sessions that were not loaded). curation=None is passed through.
+    Existing keep / dropped_by / drop_reason are untouched.
     """
+    cols = ["lat_bias_abs", "var_lat_bias_abs", "lick_bias"]
     rows = []
     if len(df_trials_raw):
         for ses_idx, df_ses_trials in df_trials_raw.groupby("ses_idx", sort=False):
@@ -233,31 +232,23 @@ def drop_lick_bias_sessions(curation, df_sess, df_trials_raw,
             rows.append({"ses_idx": ses_idx,
                          "lat_bias_abs": lat_bias, "var_lat_bias_abs": var_bias})
     metrics = pd.DataFrame(rows, columns=["ses_idx", "lat_bias_abs", "var_lat_bias_abs"])
+    # NaN compares False, so a session with no estimable bias is not flagged
+    metrics["lick_bias"] = (metrics["lat_bias_abs"] > max_lat_bias) & (
+        metrics["var_lat_bias_abs"] > max_var_lat_bias)
 
-    df_sess = df_sess.drop(columns=["lat_bias_abs", "var_lat_bias_abs", "lick_bias"], errors="ignore")
-    df_sess = df_sess.merge(metrics, on="ses_idx", how="left")
-    # NaN compares False, so a session with no estimable bias is kept
-    df_sess["lick_bias"] = (df_sess["lat_bias_abs"] > max_lat_bias) & (
-        df_sess["var_lat_bias_abs"] > max_var_lat_bias)
+    df_sess = df_sess.drop(columns=cols, errors="ignore").merge(metrics, on="ses_idx", how="left")
+    df_sess["lick_bias"] = df_sess["lick_bias"].fillna(False).astype(bool)
 
-    biased = df_sess["lick_bias"]
-    if not biased.any():
-        return curation, df_sess
+    if curation is not None:
+        curation = curation.drop(columns=cols, errors="ignore").merge(
+            metrics, on="ses_idx", how="left")
+        curation["lick_bias"] = curation["lick_bias"].fillna(False).astype(bool)
 
-    dropped = df_sess.loc[biased].set_index("ses_idx")
-    print(f"Dropping {len(dropped)} session(s) with lick bias (lat_bias_abs > {max_lat_bias} "
-          f"and var_lat_bias_abs > {max_var_lat_bias}): "
-          f"{dropped[['lat_bias_abs', 'var_lat_bias_abs']].round(3).to_dict('index')}")
-
-    reason = (dropped["lat_bias_abs"].round(3).astype(str) + " / "
-              + dropped["var_lat_bias_abs"].round(3).astype(str))
-    curation = curation.astype({"dropped_by": object, "drop_reason": object})
-    sel = curation["ses_idx"].isin(dropped.index) & curation["keep"]
-    curation.loc[sel, "keep"] = False
-    curation.loc[sel, "dropped_by"] = "lick_bias"
-    curation.loc[sel, "drop_reason"] = (
-        "lat_bias_abs / var_lat_bias_abs: " + curation.loc[sel, "ses_idx"].map(reason))
-    return curation, df_sess[~biased]
+    flagged = df_sess.loc[df_sess["lick_bias"], "ses_idx"].tolist()
+    if flagged:
+        print(f"Lick bias flagged (lat_bias_abs > {max_lat_bias} and var_lat_bias_abs > "
+              f"{max_var_lat_bias}), kept: {flagged}")
+    return curation, df_sess
 
 
 def curate_poor_model_fits(curation, df_sess_fm, df_trials_enriched, enrich_cols,

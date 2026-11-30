@@ -517,12 +517,13 @@ def select_sessions(file_locations, curation=None, **parameters):
     file_locations: NWB paths (or a single path)
     curation: the run's curation table, or None. When given, the session rules run in
         this order, and the first rule to drop a session records its reason:
-        drop_unchosen_recordings, drop_high_ignore_sessions, drop_lick_bias_sessions.
+        drop_unchosen_recordings, drop_high_ignore_sessions. Lick-bias metrics are
+        added to df_sess and curation but never drop a session.
 
     Returns (df_sess, curation, nwb_dict).
         df_sess: one row per kept session, sorted by session_date. With curation it
-            also carries lat_bias_abs, var_lat_bias_abs and lick_bias. May be empty when
-            every session was dropped.
+            also carries lat_bias_abs, var_lat_bias_abs and lick_bias (a flag). May be empty
+            when every session was dropped.
         curation: updated table, or None when none was given.
         nwb_dict: {s3_location: open NWB} for exactly the sessions in df_sess, in
             df_sess order. If you filter df_sess between stages, narrow this the same
@@ -573,7 +574,7 @@ def select_sessions(file_locations, curation=None, **parameters):
         df_trials_raw = pd.concat(trial_frames, ignore_index=True) if trial_frames else pd.DataFrame()
         if len(df_trials_raw):
             df_trials_raw = df_trials_raw[df_trials_raw["s3_location"].isin(df_sess["s3_location"])]
-        curation, df_sess = data_curation_helpers.drop_lick_bias_sessions(
+        curation, df_sess = data_curation_helpers.add_lick_bias_metrics(
             curation, df_sess, df_trials_raw)
 
     # sort sessions

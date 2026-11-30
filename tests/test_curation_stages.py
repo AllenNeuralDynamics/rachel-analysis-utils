@@ -109,9 +109,9 @@ class SelectSessionsTest(unittest.TestCase):
                 self.paths, curation=_curation(), **PARAMS)
 
     def test_kept_sessions_sorted_by_date(self):
-        """Dedupe, ignore rate and lick bias drop A2, B and C; A and D remain."""
+        """Dedupe and ignore rate drop A2 and B; lick bias drops nothing."""
         self.assertEqual(self.df_sess["ses_idx"].tolist(),
-                         [_ses_idx(A), _ses_idx(D)])
+                         [_ses_idx(A), _ses_idx(C), _ses_idx(D)])
 
     def test_nwb_dict_matches_df_sess(self):
         """nwb_dict holds exactly df_sess's sessions, in df_sess order."""
@@ -135,11 +135,30 @@ class SelectSessionsTest(unittest.TestCase):
         self.assertTrue(np.isnan(row["lat_bias_abs"]))
         self.assertFalse(row["lick_bias"])
 
-    def test_first_rule_to_drop_records_reason(self):
-        """B fails ignore rate and lick bias; the earlier rule's reason wins."""
-        by_ses = self.curation.set_index("ses_idx")["dropped_by"]
-        self.assertEqual(by_ses[_ses_idx(B)], "high_ignore_rate")
-        self.assertEqual(by_ses[_ses_idx(C)], "lick_bias")
+    def test_lick_bias_never_drops(self):
+        """C is lick-biased but kept; only B's high ignore rate drops a session."""
+        cur = self.curation.set_index("ses_idx")
+        self.assertEqual(cur.loc[_ses_idx(B), "dropped_by"], "high_ignore_rate")
+        self.assertTrue(cur.loc[_ses_idx(C), "keep"])
+        self.assertTrue(pd.isna(cur.loc[_ses_idx(C), "dropped_by"]))
+        self.assertNotIn("lick_bias", set(cur["dropped_by"].dropna()))
+
+    def test_lick_bias_flag(self):
+        """Only the biased, kept session C is flagged; D (no trials) is not."""
+        flag = self.df_sess.set_index("ses_idx")["lick_bias"]
+        self.assertEqual(flag.to_dict(), {_ses_idx(A): False, _ses_idx(C): True,
+                                          _ses_idx(D): False})
+
+    def test_metrics_added_to_curation(self):
+        """Curation rows carry the same metrics as df_sess, by session."""
+        cur = self.curation.set_index("ses_idx")
+        sess = self.df_sess.set_index("ses_idx")
+        for col in ["lat_bias_abs", "var_lat_bias_abs"]:
+            for ses in sess.index:
+                self.assertEqual(cur.loc[ses, col], sess.loc[ses, col]) \
+                    if not pd.isna(sess.loc[ses, col]) else \
+                    self.assertTrue(pd.isna(cur.loc[ses, col]))
+        self.assertTrue(cur.loc[_ses_idx(C), "lick_bias"])
 
     def test_unchosen_recording_removed_from_curation(self):
         """The duplicate A2 recording's curation rows are gone."""

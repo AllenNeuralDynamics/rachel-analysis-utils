@@ -497,12 +497,61 @@ def split_fiber(df_fip, preprocessing):
     return df_fip
 
 
-def get_nwb_processed(file_locations, curation=None, **parameters) -> None:
-    interested_channels = list(parameters["channels"].keys())
-    if parameters['preprocessing'] != "raw":
-        interested_channels = [channel + '_' + parameters['preprocessing'] for channel in interested_channels]
-    df_sess = nwb_utils.create_df_session(file_locations)
-    df_sess['s3_location'] = file_locations
+def _interested_channels(parameters):
+    """Full FIP stream names for parameters['channels'] under the run's preprocessing,
+    e.g. 'G_0' -> 'G_0_dff-bright_mc-iso-IRLS' (unchanged when preprocessing is 'raw')."""
+    channels = list(parameters["channels"].keys())
+    if parameters["preprocessing"] != "raw":
+        channels = [channel + "_" + parameters["preprocessing"] for channel in channels]
+    return channels
+
+
+def select_sessions(file_locations, curation=None, **parameters):
+    """
+    Stage 1 of get_nwb_processed: build df_sess and apply every session-level curation
+    rule, before any FIP data is read.
+
+    Opens each NWB once and keeps the open object, so load_nwb_data can reuse it
+    instead of opening the file a second time.
+
+    file_locations: NWB paths (or a single path)
+    curation: the run's curation table, or None. When given, the session rules run in
+        this order, and the first rule to drop a session records its reason:
+        drop_unchosen_recordings, drop_high_ignore_sessions, drop_lick_bias_sessions.
+
+    Returns (df_sess, curation, nwb_dict).
+        df_sess: one row per kept session, sorted by session_date. With curation it
+            also carries lat_bias_abs, var_lat_bias_abs and lick_bias. May be empty when
+            every session was dropped.
+        curation: updated table, or None when none was given.
+        nwb_dict: {s3_location: open NWB} for exactly the sessions in df_sess, in
+            df_sess order. If you filter df_sess between stages, narrow this the same
+            way: nwb_dict = {p: nwb_dict[p] for p in df_sess["s3_location"]}.
+    """
+    if isinstance(file_locations, str):
+        file_locations = [file_locations]
+
+    # one open per session; trials are built here only to feed the lick-bias rule, and
+    # load_nwb_data rebuilds them from the same open object
+    nwb_dict, sess_frames, trial_frames = {}, [], []
+    for i, path in enumerate(file_locations, 1):
+        print(f"Loading NWB {i}/{len(file_locations)}: {path.split('/')[-1]}")
+        nwb = nwb_utils.load_nwb_from_filename(path)
+        print(f"  opened {path.split('/')[-1]}")
+        nwb_dict[path] = nwb
+        df_ses = nwb_utils.create_df_session(nwb)
+        df_ses["s3_location"] = path
+        sess_frames.append(df_ses)
+        if curation is not None:
+            try:
+                df_tr = nwb_utils.create_df_trials(nwb, verbose=False)
+                df_tr["s3_location"] = path
+                trial_frames.append(df_tr)
+            except Exception as e:
+                # not dropped here: the session keeps NaN lick-bias metrics, and
+                # load_nwb_data skips it on the same error, as it always has
+                print(f"No trials for {path}: {e}; lick-bias QC skipped for it.")
+    df_sess = pd.concat(sess_frames)
 
     # check for multiple sessions on the same day
     dup_mask = df_sess.duplicated(subset=['ses_idx'], keep=False)
@@ -512,43 +561,85 @@ def get_nwb_processed(file_locations, curation=None, **parameters) -> None:
         df_sess = (df_sess.sort_values(by=['ses_idx','finished_trials'], ascending=False)
                          .drop_duplicates(subset=['ses_idx'], keep='first')
                   )
+
     if curation is not None:
         # the curation CSV holds a row per recording regardless of what was dispatched,
         # so narrow it to the recordings kept above even when df_sess had no duplicates
         curation = data_curation_helpers.drop_unchosen_recordings(curation, df_sess)
-        # df_sess already carries ignore_rate, so disengaged sessions go before any trials load
         curation, df_sess = data_curation_helpers.drop_high_ignore_sessions(curation, df_sess)
-        if df_sess.empty:
-            # nothing left to load; hand the curation back so the caller can still save it
-            print("Every session was dropped by curation (high ignore rate); no NWB data loaded.")
-            return (df_sess, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), curation)
+
+        # keyed by s3_location, not ses_idx: two same-day recordings share a ses_idx, and
+        # matching on it would pool both into one lick-bias estimate
+        df_trials_raw = pd.concat(trial_frames, ignore_index=True) if trial_frames else pd.DataFrame()
+        if len(df_trials_raw):
+            df_trials_raw = df_trials_raw[df_trials_raw["s3_location"].isin(df_sess["s3_location"])]
+        curation, df_sess = data_curation_helpers.drop_lick_bias_sessions(
+            curation, df_sess, df_trials_raw)
 
     # sort sessions
-    df_sess = (df_sess.sort_values(by=['session_date']) 
+    df_sess = (df_sess.sort_values(by=['session_date'])
                          .reset_index(drop=True)
               )
-    # only read last N sessions unless daily, weekly plots are requested
-    if parameters["plot_types"]=="avg_lastN_sess":
-        df_sess = df_sess.tail(parameters["last_N_sess"])
 
-    
-    (df_trials, df_events, df_fip) = co_utils.get_all_df_for_nwb(filename_sessions=df_sess['s3_location'].values, interested_channels = interested_channels)
+    # only the kept sessions, in df_sess order; dropped sessions' objects are released
+    nwb_dict = {path: nwb_dict[path] for path in df_sess["s3_location"]}
+    return df_sess, curation, nwb_dict
+
+
+def load_nwb_data(nwb_dict, **parameters):
+    """
+    Stage 2 of get_nwb_processed: read df_trials, df_events and df_fip from the NWBs
+    select_sessions already opened, without opening them again.
+
+    nwb_dict: {s3_location: open NWB} from select_sessions, in the order to load.
+
+    Returns (df_trials, df_events, df_fip); df_fip carries split_fiber's patch_cord and
+    preprocessing columns. A session whose trials, FIP or events fail to build is
+    skipped as in co_utils.get_all_df_for_nwb.
+    """
+    if not nwb_dict:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    (df_trials, df_events, df_fip) = co_utils.get_all_df_for_nwb(
+        filename_sessions=list(nwb_dict.values()),
+        interested_channels=_interested_channels(parameters))
 
     if len(df_fip):
         df_fip = split_fiber(df_fip, parameters['preprocessing'])
-        if curation is not None:
-            if not parameters.get("qc_curation", False):
-                logger.info("Curation provided: the intended measurements in parameters['channels'] "
-                            "are ignored in favor of the CSV's targets.")
-
-            df_fip = data_curation_helpers.apply_curation_df_fip(df_fip, curation)
+    return df_trials, df_events, df_fip
 
 
-            # sessions left with no fibers would otherwise linger in df_sess while
-            # get_dummy_nwbs skips them, so drop them here to keep the two in step
-            kept_sessions = set(df_fip['ses_idx'].unique())
-            df_sess = df_sess[df_sess['ses_idx'].isin(kept_sessions)]
-            df_trials = df_trials[df_trials['ses_idx'].isin(kept_sessions)]
+def process_nwb_data(df_sess, df_trials, df_events, df_fip, curation=None, **parameters):
+    """
+    Stage 3 of get_nwb_processed: fiber-level curation, the foraging-model fit and the
+    trial/FIP enrichment.
+
+    Fiber curation runs first because it renames df_fip['event'] to each fiber's curated
+    target, and the FIP enrichment names its df_trials columns after 'event'. The
+    poor-model-fit curation runs before the FIP enrichment so the fiber trial table
+    inherits its blanked columns.
+
+    Returns (df_sess_fm, df_trials_final, df_events, df_fip_final, curation).
+    Note: enrich_nwb_by_week, the last step, adds week_interval to its input frames in
+    place.
+    """
+    if len(df_fip) and curation is not None:
+        if not parameters.get("qc_curation", False):
+            logger.info("Curation provided: the intended measurements in parameters['channels'] "
+                        "are ignored in favor of the CSV's targets.")
+
+        df_fip = data_curation_helpers.apply_curation_df_fip(df_fip, curation)
+
+        # sessions left with no fibers would otherwise linger in df_sess while
+        # get_dummy_nwbs skips them, so drop them here to keep the two in step
+        kept_sessions = set(df_fip['ses_idx'].unique())
+        df_sess = df_sess[df_sess['ses_idx'].isin(kept_sessions)]
+        df_trials = df_trials[df_trials['ses_idx'].isin(kept_sessions)]
+
+        if df_sess.empty:
+            # nothing left to fit; same shape the empty-load path returns
+            print("Curation left no fibers in any session; no model fit run.")
+            return (df_sess, df_trials, df_events, df_fip, curation)
 
     df_trials_fm, df_sess_fm = co_utils.get_foraging_model_info(df_trials, df_sess, loc = None, model_name = parameters["fitted_model"])
 
@@ -565,11 +656,13 @@ def get_nwb_processed(file_locations, curation=None, **parameters) -> None:
 
     if len(df_fip):
         [df_fip_all, df_trials_fip_enriched] = enrich_dfs.enrich_fip_in_df_trials(df_fip, df_trials_enriched)
-        (df_fip_final, df_trials_final, df_trials_fip) = enrich_dfs.remove_tonic_df_fip(df_fip_all, df_trials_enriched, df_trials_fip_enriched)
+        (df_fip_final, df_trials_final, _) = enrich_dfs.remove_tonic_df_fip(df_fip_all, df_trials_enriched, df_trials_fip_enriched)
     else:
-        warnings.warn(f"channels {interested_channels} not found in df_fip.")
+        warnings.warn(f"channels {_interested_channels(parameters)} not found in df_fip.")
         df_fip_final = df_fip
-        df_trials_final = df_trials 
+        # the model-fit trials, not the raw ones: callers read RPE / Q columns from it
+        # whether or not any fiber was found
+        df_trials_final = df_trials_enriched
 
     # remove preprocessing suffix from df_trials
     if parameters['preprocessing'] != "raw":
@@ -581,3 +674,24 @@ def get_nwb_processed(file_locations, curation=None, **parameters) -> None:
     # return all dataframes, plus curation narrowed to the loaded recordings
     # (None when no curation was given)
     return (df_sess_fm, df_trials_final, df_events, df_fip_final, curation)
+
+
+def get_nwb_processed(file_locations, curation=None, **parameters):
+    """
+    Load, curate and enrich the sessions in file_locations:
+    select_sessions -> load_nwb_data -> process_nwb_data. Call those directly to stop
+    after any stage, e.g. select_sessions alone to tune session-level QC thresholds
+    without reading FIP data.
+
+    Returns (df_sess, df_trials, df_events, df_fip, curation). When curation drops every
+    session, df_sess is empty, the three data frames are empty, and no FIP is read.
+    """
+    df_sess, curation, nwb_dict = select_sessions(file_locations, curation=curation, **parameters)
+    if df_sess.empty:
+        # nothing left to load; hand the curation back so the caller can still save it
+        print("Every session was dropped by curation; no NWB data loaded.")
+        return (df_sess, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), curation)
+
+    df_trials, df_events, df_fip = load_nwb_data(nwb_dict, **parameters)
+    return process_nwb_data(df_sess, df_trials, df_events, df_fip,
+                            curation=curation, **parameters)

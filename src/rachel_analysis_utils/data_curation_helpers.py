@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import gaussian_kde
 from aind_bwnm_fiber_data_curation_utils import data as _curation_data
 from aind_bwnm_fiber_data_curation_utils import generate_curation_results
 
@@ -24,6 +25,9 @@ IGNORE_RATE_THRESH = 0.40
 # they are flagged (not dropped) so RPE plots can skip them
 MIN_QVALUE_SPREAD = 0.45
 POOR_FIT_COLUMN = "poor_model_fit"
+# a session is a lick-bias session when both latency-bias metrics exceed these
+LAT_BIAS_THRESH = 0.3
+VAR_LAT_BIAS_THRESH = 0.75
 
 
 def _to_ses_idx(session_id):
@@ -134,6 +138,126 @@ def drop_high_ignore_sessions(curation, df_sess, max_ignore_rate=IGNORE_RATE_THR
         curation.loc[rows, "ses_idx"].map(rates).round(3).astype(str)
     )
     return curation, df_sess[~high]
+
+
+def kde_peak(x, bw_method="scott", step_size=0.01):
+    """
+    Peak (mode) of a Gaussian kernel density estimate of x.
+
+    x: 1-D array; non-finite values are ignored
+    bw_method: KDE bandwidth rule, 'scott' or 'silverman'
+    step_size: spacing of the grid the KDE is evaluated on
+
+    Returns the x-value at the KDE's peak, or NaN with fewer than 2 finite points.
+    """
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    if len(x) < 2:
+        return np.nan
+    try:
+        kde = gaussian_kde(x, bw_method=bw_method)
+    except (np.linalg.LinAlgError, ValueError):  # e.g. all values identical
+        return np.nan
+    xs = np.arange(np.min(x), np.max(x), step_size)
+    if len(xs) == 0:  # range narrower than one step
+        return float(np.mean(x))
+    return xs[np.argmax(kde(xs))]
+
+
+def get_lick_bias_metrics(df_trials):
+    """
+    Left/right response-latency bias of one session's df_trials.
+
+    Needs 'choice_time_in_trial' and 'animal_response' (0 = left, 1 = right),
+    both of which create_df_trials already provides -- so this runs on raw
+    trials, before analysis_utils.enrich_df_trials. 'choice_time_in_trial' is
+    the go-cue-to-lick latency, and is the same quantity as enrich_df_trials'
+    'response_time': that column is choice_time_in_trial minus
+    goCue_start_time_in_trial, and the latter is identically 0 because every
+    _in_trial column is built as `col - goCue_start_time`.
+
+    Returns (lat_bias_abs, var_lat_bias_abs):
+        lat_bias_abs: abs. value of normalized difference of mode latencies,
+            |(mode_R - mode_L) / (mode_L + mode_R)|, modes from kde_peak
+        var_lat_bias_abs: abs. value of log difference of latency variances,
+            |log(var_R) - log(var_L)| (1e-7 added to each variance to avoid log(0))
+    Either is NaN when a side has too few trials to estimate.
+    """
+    lats = df_trials["choice_time_in_trial"].to_numpy(dtype=float)
+    resp = df_trials["animal_response"].to_numpy()
+    lat_L, lat_R = lats[resp == 0], lats[resp == 1]
+
+    mode_L, mode_R = kde_peak(lat_L), kde_peak(lat_R)
+    lat_bias = (mode_R - mode_L) / (mode_L + mode_R)
+
+    # nanvar of an empty / all-NaN side warns and returns NaN, which is what we want
+    with np.errstate(all="ignore"):
+        var_L, var_R = np.nanvar(lat_L), np.nanvar(lat_R)
+    var_bias = np.log(var_R + 1e-7) - np.log(var_L + 1e-7)
+    return float(np.abs(lat_bias)), float(np.abs(var_bias))
+
+
+def drop_lick_bias_sessions(curation, df_sess, df_trials_raw,
+                            max_lat_bias=LAT_BIAS_THRESH, max_var_lat_bias=VAR_LAT_BIAS_THRESH):
+    """
+    Drop sessions with a strong left/right lick bias: the animal licks one side
+    noticeably slower than the other, and with a different spread of latencies.
+    A session is dropped only when BOTH metrics exceed their thresholds:
+
+        lat_bias_abs > max_lat_bias  and  var_lat_bias_abs > max_var_lat_bias
+
+    where
+        lat_bias_abs: abs. value of normalized difference of mode latencies
+        var_lat_bias_abs: abs. value of log difference of latency variances
+    (see get_lick_bias_metrics).
+
+    curation: the run's curation table (see drop_high_ignore_sessions)
+    df_sess: needs ses_idx, which must be unique (one recording per day, i.e. after
+        nwb_utils.select_sessions' same-day dedupe). lat_bias_abs, var_lat_bias_abs and
+        lick_bias are added for every session.
+    df_trials_raw: trials of the sessions in df_sess, concatenated, e.g. straight from
+        nwb_utils.create_df_trials (no enrichment needed). Needs ses_idx,
+        choice_time_in_trial and animal_response. It must hold only one recording per
+        ses_idx: two same-day recordings would be pooled into one estimate. Sessions
+        with no trials get NaN metrics and are kept.
+
+    Returns (curation, df_sess). Curation rows of the dropped sessions that were still
+    kept get keep=False, dropped_by='lick_bias', and both metrics as drop_reason; rows
+    already dropped by an earlier step keep their own reason. Dropped sessions are
+    removed from the returned df_sess. Neither input is modified.
+    """
+    rows = []
+    if len(df_trials_raw):
+        for ses_idx, df_ses_trials in df_trials_raw.groupby("ses_idx", sort=False):
+            lat_bias, var_bias = get_lick_bias_metrics(df_ses_trials)
+            rows.append({"ses_idx": ses_idx,
+                         "lat_bias_abs": lat_bias, "var_lat_bias_abs": var_bias})
+    metrics = pd.DataFrame(rows, columns=["ses_idx", "lat_bias_abs", "var_lat_bias_abs"])
+
+    df_sess = df_sess.drop(columns=["lat_bias_abs", "var_lat_bias_abs", "lick_bias"], errors="ignore")
+    df_sess = df_sess.merge(metrics, on="ses_idx", how="left")
+    # NaN compares False, so a session with no estimable bias is kept
+    df_sess["lick_bias"] = (df_sess["lat_bias_abs"] > max_lat_bias) & (
+        df_sess["var_lat_bias_abs"] > max_var_lat_bias)
+
+    biased = df_sess["lick_bias"]
+    if not biased.any():
+        return curation, df_sess
+
+    dropped = df_sess.loc[biased].set_index("ses_idx")
+    print(f"Dropping {len(dropped)} session(s) with lick bias (lat_bias_abs > {max_lat_bias} "
+          f"and var_lat_bias_abs > {max_var_lat_bias}): "
+          f"{dropped[['lat_bias_abs', 'var_lat_bias_abs']].round(3).to_dict('index')}")
+
+    reason = (dropped["lat_bias_abs"].round(3).astype(str) + " / "
+              + dropped["var_lat_bias_abs"].round(3).astype(str))
+    curation = curation.astype({"dropped_by": object, "drop_reason": object})
+    sel = curation["ses_idx"].isin(dropped.index) & curation["keep"]
+    curation.loc[sel, "keep"] = False
+    curation.loc[sel, "dropped_by"] = "lick_bias"
+    curation.loc[sel, "drop_reason"] = (
+        "lat_bias_abs / var_lat_bias_abs: " + curation.loc[sel, "ses_idx"].map(reason))
+    return curation, df_sess[~biased]
 
 
 def curate_poor_model_fits(curation, df_sess_fm, df_trials_enriched, enrich_cols,
